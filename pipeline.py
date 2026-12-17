@@ -100,6 +100,77 @@ def calculate_name_similarity(name1: str, name2: str) -> float:
     return float(matcher.ratio())
 
 
+class FalhaAPI(Exception):
+    pass
+
+
+# --- controle de gasto no OpenAlex (lido dos cabecalhos de cada resposta) ---
+GASTO_USD = 0.0        # custo acumulado nesta execucao
+SALDO_PREPAGO = None   # saldo pre-pago informado pela API (US$)
+MAX_USD = None         # teto de gasto desta execucao (--max-usd)
+RESERVA_USD = 0.05     # para quando o saldo pre-pago chegar neste valor
+CACHE_AUTORES = {}     # evita repetir buscas/obras iguais na mesma execucao
+CACHE_OBRAS = {}
+LOG_CHAMADAS = True    # registra cada chamada ao OpenAlex em .pipeline_cache/openalex_calls.jsonl
+LOG_RAW = False        # (--log-raw) guarda tambem a resposta completa, comprimida
+
+
+def log_chamada(url, params, response, tentativa):
+    """Uma linha por chamada: endpoint, parametros (sem chave/e-mail), status, custo e meta."""
+    if not LOG_CHAMADAS:
+        return
+    try:
+        ensure_cache_dir()
+        h = response.headers
+        reg = {
+            "ts": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+            "endpoint": url.rstrip("/").rsplit("/", 1)[-1],
+            "params": {k: v for k, v in params.items() if k not in ("api_key", "mailto")},
+            "status": response.status_code,
+            "tentativa": tentativa,
+            "cost_usd": h.get("x-ratelimit-cost-usd"),
+            "credits_used": h.get("x-ratelimit-credits-used"),
+            "limit_usd": h.get("x-ratelimit-limit-usd"),
+            "remaining_usd": h.get("x-ratelimit-remaining-usd"),
+            "prepaid_remaining_usd": h.get("x-ratelimit-prepaid-remaining-usd"),
+        }
+        try:
+            corpo = response.json()
+        except ValueError:
+            corpo = None
+        if isinstance(corpo, dict):
+            reg["meta"] = corpo.get("meta")
+            reg["n_resultados"] = len(corpo.get("results") or [])
+        with open(os.path.join(CACHE_DIR, "openalex_calls.jsonl"), "a", encoding="utf-8") as f:
+            f.write(json.dumps(reg, ensure_ascii=False) + "\n")
+        if LOG_RAW:
+            import gzip
+            with gzip.open(os.path.join(CACHE_DIR, "openalex_raw.jsonl.gz"), "at", encoding="utf-8") as f:
+                f.write(json.dumps({"ts": reg["ts"], "endpoint": reg["endpoint"],
+                                    "params": reg["params"], "raw": corpo}, ensure_ascii=False) + "\n")
+    except Exception:
+        pass  # o log nunca pode derrubar a pipeline
+
+
+def registrar_custo(response):
+    global GASTO_USD, SALDO_PREPAGO
+    try:
+        GASTO_USD += float(response.headers.get("x-ratelimit-cost-usd", 0) or 0)
+        saldo = response.headers.get("x-ratelimit-prepaid-remaining-usd")
+        if saldo is not None:
+            SALDO_PREPAGO = float(saldo)
+    except (TypeError, ValueError):
+        pass
+
+
+def checar_orcamento():
+    if MAX_USD is not None and GASTO_USD >= MAX_USD:
+        raise SystemExit(f"Teto de US$ {MAX_USD:.2f} atingido (gasto US$ {GASTO_USD:.3f}). "
+                         "Rode de novo para continuar de onde parou.")
+    if SALDO_PREPAGO is not None and SALDO_PREPAGO <= RESERVA_USD:
+        raise SystemExit(f"Saldo pre-pago em US$ {SALDO_PREPAGO:.3f} (reserva US$ {RESERVA_USD:.2f}). Parando.")
+
+
 def fetch_with_retry(url, params, headers, max_retries=5, timeout=15):
     """
     Faz requests.get com retry e backoff exponencial em caso de 429 (rate limit)
@@ -109,10 +180,12 @@ def fetch_with_retry(url, params, headers, max_retries=5, timeout=15):
     for attempt in range(max_retries):
         try:
             response = requests.get(url, params=params, headers=headers, timeout=timeout)
+            log_chamada(url, params, response, attempt)
             if response.status_code == 429:
                 wait = 2 ** attempt  # 1, 2, 4, 8, 16s
                 time.sleep(wait)
                 continue
+            registrar_custo(response)
             return response
         except requests.exceptions.RequestException:
             wait = 2 ** attempt
@@ -122,6 +195,9 @@ def fetch_with_retry(url, params, headers, max_retries=5, timeout=15):
 
 def fetch_author_works_from_openalex(author_id: str, max_works: int = 10, max_year: int = 2024) -> list:
     clean_id = author_id.split("/")[-1] if "/" in str(author_id) else author_id
+    chave = (clean_id, max_works, max_year)
+    if chave in CACHE_OBRAS:
+        return CACHE_OBRAS[chave]
     url = "https://api.openalex.org/works"
 
     params = {
@@ -136,7 +212,7 @@ def fetch_author_works_from_openalex(author_id: str, max_works: int = 10, max_ye
 
     response = fetch_with_retry(url, params, headers)
     if response is None or response.status_code != 200:
-        return []
+        raise FalhaAPI(getattr(response, "status_code", "sem resposta (429 ou rede)"))
 
     try:
         results = response.json().get("results", [])
@@ -151,12 +227,16 @@ def fetch_author_works_from_openalex(author_id: str, max_works: int = 10, max_ye
                 "year": work.get("publication_year", None),
                 "coauthors": coauthors
             })
+        CACHE_OBRAS[chave] = works_data
         return works_data
     except Exception:
         return []
 
 
 def fetch_openalex_candidates(target_name: str, tau_lex: float = 0.65, top_n: int = 5, max_year: int = 2024) -> list:
+    chave = (target_name, tau_lex, top_n, max_year)
+    if chave in CACHE_AUTORES:
+        return CACHE_AUTORES[chave]
     url = "https://api.openalex.org/authors"
     params = {"search": target_name, "per_page": top_n, "mailto": MAILTO}
     if OPENALEX_API_KEY:
@@ -166,7 +246,7 @@ def fetch_openalex_candidates(target_name: str, tau_lex: float = 0.65, top_n: in
 
     response = fetch_with_retry(url, params, headers)
     if response is None or response.status_code != 200:
-        return []
+        raise FalhaAPI(getattr(response, "status_code", "sem resposta (429 ou rede)"))
 
     try:
         data = response.json()
@@ -202,17 +282,19 @@ def fetch_openalex_candidates(target_name: str, tau_lex: float = 0.65, top_n: in
                 "affiliations": affiliations
             })
 
+        CACHE_AUTORES[chave] = candidates
         return candidates
+    except FalhaAPI:
+        raise
     except Exception as e:
-        print(f"Erro ao buscar candidatos no OpenAlex: {e}")
-        return []
+        raise FalhaAPI(e)
 
 
 # ==============================================================================
 # PIPELINE BASEADA EM STEPS (ETAPAS)
 # ==============================================================================
 
-def step_1_load_sucupira(autores_csv, prod1_csv, prod2_csv, ppg_filter=None, sample_size=0, max_year=2024) -> list:
+def step_1_load_sucupira(autores_csv, producoes_csv, ppg_filter=None, sample_size=0, max_year=2024) -> list:
     """STEP 1: Carrega dados validados da Sucupira (só docentes) e monta o dataset.
     ppg_filter=None -> base inteira. sample_size=0 -> todos os docentes."""
     ppg_key = re.sub(r"\W+", "_", ppg_filter)[:30] if ppg_filter else "todos"
@@ -229,7 +311,7 @@ def step_1_load_sucupira(autores_csv, prod1_csv, prod2_csv, ppg_filter=None, sam
         autores_csv = [autores_csv]
     df_autores = pd.concat(
         [pd.read_csv(p, sep=";", encoding="iso-8859-1", low_memory=False, on_bad_lines="skip")
-        for p in autores_csv],
+         for p in autores_csv],
         ignore_index=True,
     )
     df_autores = df_autores.drop_duplicates()
@@ -247,9 +329,22 @@ def step_1_load_sucupira(autores_csv, prod1_csv, prod2_csv, ppg_filter=None, sam
             (df_autores["NM_PROGRAMA_IES"].str.contains(ppg_filter, case=False, na=False))
         ]
 
-    df_p1 = pd.read_csv(prod1_csv, sep=";", encoding="iso-8859-1", low_memory=False, on_bad_lines="skip")
-    df_p2 = pd.read_csv(prod2_csv, sep=";", encoding="iso-8859-1", low_memory=False, on_bad_lines="skip")
-    df_producoes = pd.concat([df_p1, df_p2], ignore_index=True)
+    if isinstance(producoes_csv, str):
+        producoes_csv = [producoes_csv]
+    dfs_prod = []
+    for p in producoes_csv:
+        df_tmp = pd.read_csv(p, sep=";", encoding="iso-8859-1", low_memory=False, on_bad_lines="skip")
+        nome_arq = os.path.basename(p).lower()
+        if "artpe" in nome_arq:
+            df_tmp["_PRIORIDADE"] = 1
+        elif "anais" in nome_arq:
+            df_tmp["_PRIORIDADE"] = 2
+        elif "livro" in nome_arq:
+            df_tmp["_PRIORIDADE"] = 3
+        else:
+            df_tmp["_PRIORIDADE"] = 4
+        dfs_prod.append(df_tmp)
+    df_producoes = pd.concat(dfs_prod, ignore_index=True)
 
     col_key_autores = "ID_ADD_PRODUCAO_INTELECTUAL" if "ID_ADD_PRODUCAO_INTELECTUAL" in df_autores.columns else "ID_PRODUCAO_INTELECTUAL"
     col_key_producoes = "ID_ADD_PRODUCAO_INTELECTUAL" if "ID_ADD_PRODUCAO_INTELECTUAL" in df_producoes.columns else "ID_PRODUCAO_INTELECTUAL"
@@ -277,7 +372,8 @@ def step_1_load_sucupira(autores_csv, prod1_csv, prod2_csv, ppg_filter=None, sam
         col_key_producoes: df_producoes[col_key_producoes],
         "TITULO_PROD": df_producoes[coluna_titulo],
         "ANO_PROD": pd.to_numeric(df_producoes[coluna_ano], errors="coerce").fillna(0).astype(int) if coluna_ano else 0,
-    }).drop_duplicates()
+        "_PRIORIDADE": df_producoes["_PRIORIDADE"],
+    }).sort_values("_PRIORIDADE").drop_duplicates(subset=[col_key_producoes, "TITULO_PROD"])
 
     df_merged = pd.merge(df_autores, df_prod_subset, left_on=col_key_autores, right_on=col_key_producoes, how="left")
 
@@ -290,11 +386,11 @@ def step_1_load_sucupira(autores_csv, prod1_csv, prod2_csv, ppg_filter=None, sam
     if sample_size:
         docentes_df = docentes_df.head(sample_size)
 
-    # 10 obras mais recentes por docente, sem loop de filtro no dataframe inteiro
+    # 10 obras mais recentes por docente (priorizando artpe > anais > livro)
     df_top = (
         df_merged[df_merged["ID_PESSOA_DOCENTE"].isin(docentes_df["ID_PESSOA_DOCENTE"])]
         .query("ANO_PROD <= @max_year")
-        .sort_values("ANO_PROD", ascending=False)
+        .sort_values(["_PRIORIDADE", "ANO_PROD"], ascending=[True, False])
         .drop_duplicates(subset=["ID_PESSOA_DOCENTE", "TITULO_PROD"])
         .groupby("ID_PESSOA_DOCENTE", sort=False)
         .head(10)
@@ -348,6 +444,7 @@ def step_2_fetch_candidates(dataset_docentes, tag: str) -> list:
     print("\n[STEP 2] Consultando candidatos no OpenAlex...")
     enriched_dataset = []
     total = len(dataset_docentes)
+    falhas = seguidas = buscados = 0
 
     for idx, item in enumerate(dataset_docentes, start=1):
         doc_id = item["docente_id"]
@@ -355,12 +452,32 @@ def step_2_fetch_candidates(dataset_docentes, tag: str) -> list:
             enriched_dataset.append(done[doc_id])
             continue
 
+        checar_orcamento()
         print(f"  [{idx}/{total}] Buscando para: {item['docente_name']}")
-        cands = fetch_openalex_candidates(item["docente_name"], tau_lex=0.65, top_n=5, max_year=2024)
+        try:
+            cands = fetch_openalex_candidates(item["docente_name"], tau_lex=0.65, top_n=5, max_year=2024)
+        except FalhaAPI as e:
+            # nao salva nada: este docente sera buscado de novo na proxima execucao
+            falhas += 1
+            seguidas += 1
+            print(f"    -> Falha na API: {e}")
+            if seguidas >= 5:
+                raise SystemExit("5 falhas seguidas.")
+            continue
+        seguidas = 0
         row = {**item, "candidates": cands}
         append_llm_result(row, partial_file)  # só anexa uma linha JSON no arquivo
         enriched_dataset.append(row)
+        buscados += 1
+        if buscados % 25 == 0:
+            print(f"    $$ {buscados} docentes buscados | gasto US$ {GASTO_USD:.3f} "
+                  f"({GASTO_USD / buscados:.5f} por docente) | saldo pre-pago: {SALDO_PREPAGO}")
 
+    if buscados:
+        print(f"--> [STEP 2] Gasto nesta execucao: US$ {GASTO_USD:.3f} em {buscados} docentes "
+              f"(saldo pre-pago: {SALDO_PREPAGO})")
+    if falhas:
+        raise SystemExit(f"{falhas} docentes falharam. Rode de novo para buscar so esses.")
     save_checkpoint(cache_key, enriched_dataset)
     print("--> [STEP 2] Concluído e salvo.")
     return enriched_dataset
@@ -471,6 +588,7 @@ def step_4_process_llm_with_resilience(eval_pairs, client, model_name) -> list:
     decision deve assumir um dos valores: validate_candidate, reject_candidate, uncertain
     """.strip()
 
+    sem_credito = 0
     for idx, pair in enumerate(eval_pairs, start=1):
         doc_id = pair["docente_id"]
         doc_name = pair["docente_name"]
@@ -527,9 +645,18 @@ def step_4_process_llm_with_resilience(eval_pairs, client, model_name) -> list:
             append_llm_result(row)
             results.append(row)
             print("    -> Sucesso e salvo no Checkpoint!")
+            sem_credito = 0
 
         except Exception as e:
-            print(f"    -> Erro na requisição LLM: {e}. O progresso anterior permanece seguro.")
+            print(f"    -> Erro na requisição LLM: {str(e)[:300]}. O progresso anterior permanece seguro.")
+            if "402" in str(e):
+                sem_credito += 1
+                if sem_credito >= 3:
+                    print("!!! LLM INTERROMPIDA: sem creditos (402 tres vezes seguidas). "
+                          "Recarregue e rode de novo para continuar de onde parou.")
+                    break
+            else:
+                sem_credito = 0
 
     print(f"--> [STEP 4] Concluído. Total de avaliações finalizadas: {len(results)}")
     return results
@@ -560,22 +687,39 @@ def step_5_export_reports(results, output_path):
 # ==============================================================================
 
 def main():
-    parser = argparse.ArgumentParser(description="Pipeline Resiliente de Desambiguação")
+    global MAX_USD, RESERVA_USD, LOG_RAW
+    parser = argparse.ArgumentParser(description="Pipeline de desambiguação")
     parser.add_argument("--autores", nargs="+", default=[
     "br-capes-colsucup-prod-autor-2021a2024-2025-12-01-bibliografica-artpe-2021.csv",
     "br-capes-colsucup-prod-autor-2021a2024-2025-12-01-bibliografica-artpe-2022.csv",
     "br-capes-colsucup-prod-autor-2021a2024-2025-12-01-bibliografica-artpe-2023.csv",
     "br-capes-colsucup-prod-autor-2021a2024-2025-12-01-bibliografica-artpe-2024.csv",
+    "br-capes-colsucup-prod-autor-2021a2024-2025-12-01-bibliografica-anais-2021.csv",
+    "br-capes-colsucup-prod-autor-2021a2024-2025-12-01-bibliografica-anais-2022.csv",
+    "br-capes-colsucup-prod-autor-2021a2024-2025-12-01-bibliografica-anais-2023.csv",
+    "br-capes-colsucup-prod-autor-2021a2024-2025-12-01-bibliografica-anais-2024.csv",
+    "br-capes-colsucup-prod-autor-2021a2024-2025-12-01-bibliografica-livro.csv"
     ])
-    parser.add_argument("--producoes1", default="br-capes-colsucup-producao-2021a2024-2025-12-01-bibliografica-artpe-p1.csv")
-    parser.add_argument("--producoes2", default="br-capes-colsucup-producao-2021a2024-2025-12-01-bibliografica-artpe-p2.csv")
+    parser.add_argument("--producoes", nargs="+", default=[
+        "br-capes-colsucup-producao-2021a2024-2025-12-01-bibliografica-artpe-p1.csv",
+        "br-capes-colsucup-producao-2021a2024-2025-12-01-bibliografica-artpe-p2.csv",
+        "br-capes-colsucup-producao-2021a2024-2025-12-01-bibliografica-anais.csv",
+        "br-capes-colsucup-producao-2021a2024-2025-12-01-bibliografica-livro.csv",
+    ])
     parser.add_argument("--ppg", default=None, help="Filtro de programa (vazio = base inteira)")
     parser.add_argument("--sample-size", type=int, default=0, help="0 = todos os docentes")
-    parser.add_argument("--model", default="labic-text")
-    parser.add_argument("--output", default="teste_desambiguacao_ccmc.xlsx")
+    parser.add_argument("--model", default="cortex-icmc")
+    parser.add_argument("--output", default="teste_desambiguacao.xlsx")
     parser.add_argument("--reset-cache", action="store_true", help="Apaga todos os checkpoints locais antes de iniciar")
+    parser.add_argument("--max-usd", type=float, default=None,
+                        help="Teto de gasto no OpenAlex nesta execucao (US$); para ao atingir")
+    parser.add_argument("--reserva-usd", type=float, default=0.05,
+                        help="Para quando o saldo pre-pago do OpenAlex chegar a este valor (US$)")
+    parser.add_argument("--log-raw", action="store_true",
+                        help="Guarda tambem a resposta completa do OpenAlex (comprimida; ocupa espaco)")
 
     args = parser.parse_args()
+    MAX_USD, RESERVA_USD, LOG_RAW = args.max_usd, args.reserva_usd, args.log_raw
 
     if args.reset_cache:
         import shutil
@@ -592,14 +736,14 @@ def main():
     # Execução encadeada dos Steps com tolerância a falhas
     tag = make_tag(args.ppg, args.sample_size)
 
-    dataset = step_1_load_sucupira(args.autores, args.producoes1, args.producoes2, args.ppg, args.sample_size)
+    dataset = step_1_load_sucupira(args.autores, args.producoes, args.ppg, args.sample_size)
     enriched_dataset = step_2_fetch_candidates(dataset, tag)
     eval_pairs = step_3_build_graph_contexts(enriched_dataset, tag)
     llm_results = step_4_process_llm_with_resilience(eval_pairs, client, args.model)
     step_5_export_reports(llm_results, args.output)
 
     print("\n" + "="*70)
-    print("PIPELINE EXECUTADO COM SUCESSO E RESILIÊNCIA!")
+    print("PIPELINE EXECUTADA COM SUCESSO!")
     print("="*70)
 
 if __name__ == "__main__":
